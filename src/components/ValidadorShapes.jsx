@@ -112,6 +112,8 @@ const computeBBox = (geometry) => {
 
 // Campos obligatorios requeridos en la cabecera / propiedades del GeoJSON
 const MANDATORY_GEOJSON_FIELDS = ['ccaa_cd', 'zbs_cd', 'zbs_st', 'area_cd', 'area_st'];
+const GEOJSON_COLUMN_MAPPING_PREFIX = 'column:';
+const CCAA_CODE_MAPPING_PREFIX = 'ccaa:';
 
 // Valida que TODOS los elementos de la colección incluyan las claves en su cabecera (sin exigir que tengan valor)
 const validateAllGeoJsonFeatures = (features) => {
@@ -196,6 +198,8 @@ export default function ValidadorShapes() {
   const [spatialAudit, setSpatialAudit] = useState({ matches: [], modified: [] });
   const [fileName, setFileName] = useState('');
   const [fileStats, setFileStats] = useState(null);
+  const [pendingGeoJSON, setPendingGeoJSON] = useState(null);
+  const [geoJSONMapping, setGeoJSONMapping] = useState({});
   const [comments, setComments] = useState({});
   const [notification, setNotification] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -226,12 +230,15 @@ export default function ValidadorShapes() {
 
   const mapContainer = useRef(null);
   const mapRef = useRef(null);
+  const auditDataRef = useRef(null);
+  auditDataRef.current = { report, spatialAudit, comments };
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapLibreReady, setMapLibreReady] = useState(false);
 
   // Referencias estables de memoria para evitar retener JSONs gigantes en el heap
   const baseFeaturesRef = useRef([]);
   const upFeaturesRef = useRef([]);
+  const pendingGeoJSONRef = useRef(null);
   const baseMapRef = useRef(new Map());
   const upMapRef = useRef(new Map());
 
@@ -252,6 +259,28 @@ export default function ValidadorShapes() {
 
   const toggleSection = (sec) => setOpenSections(prev => ({ ...prev, [sec]: !prev[sec] }));
   const handleCommentChange = (key, text) => setComments(prev => ({ ...prev, [key]: text }));
+  const renderJustificationStatus = (key) => {
+    const complete = Boolean(comments[key]?.trim());
+    return (
+      <span
+        aria-label={complete ? 'Justificación completada' : 'Justificación pendiente'}
+        style={{
+          display: 'block',
+          width: 'fit-content',
+          marginBottom: '4px',
+          color: complete ? '#15803D' : '#B45309',
+          backgroundColor: complete ? '#DCFCE7' : '#FEF3C7',
+          borderRadius: '4px',
+          padding: '2px 6px',
+          fontSize: '0.62rem',
+          fontWeight: '700',
+          whiteSpace: 'nowrap'
+        }}
+      >
+        {complete ? '✓ Justificada' : 'Pendiente'}
+      </span>
+    );
+  };
 
   // Sincronización de capas en MapLibre tanto en modo ZBS como en modo Áreas fusionadas
   const syncMapSources = useCallback(async () => {
@@ -490,6 +519,22 @@ export default function ValidadorShapes() {
           }
         });
 
+        map.addLayer({
+          id: 'audit-base-hover-line',
+          type: 'line',
+          source: 'audit-base-source',
+          paint: {
+            'line-color': '#EF4444',
+            'line-width': [
+              'case',
+              ['boolean', ['feature-state', 'hover'], false],
+              4.5,
+              0
+            ],
+            'line-dasharray': [2, 1]
+          }
+        });
+
         // Capa de foco / resaltado de incidencia activa
         map.addSource('audit-focus-source', {
           type: 'geojson',
@@ -497,12 +542,25 @@ export default function ValidadorShapes() {
         });
 
         map.addLayer({
-          id: 'audit-focus-line',
+          id: 'audit-focus-base-line',
           type: 'line',
           source: 'audit-focus-source',
+          filter: ['==', ['get', 'focusSide'], 'base'],
           paint: {
-            'line-color': ASPIRE_THEME.yellow,
-            'line-width': 3.8
+            'line-color': ASPIRE_THEME.redBase,
+            'line-width': 4.8,
+            'line-dasharray': [3, 2]
+          }
+        });
+
+        map.addLayer({
+          id: 'audit-focus-up-line',
+          type: 'line',
+          source: 'audit-focus-source',
+          filter: ['==', ['get', 'focusSide'], 'up'],
+          paint: {
+            'line-color': ASPIRE_THEME.blueUp,
+            'line-width': 4.8
           }
         });
 
@@ -535,19 +593,27 @@ export default function ValidadorShapes() {
         };
 
         const handleDualHoverMove = (e) => {
-          if (!e.features || !e.features.length) return;
+          const hoveredFeatures = map.queryRenderedFeatures(e.point, {
+            layers: ['audit-up-fill', 'audit-base-fill']
+          });
+          const baseFeat = hoveredFeatures.find((feature) => feature.layer.id === 'audit-base-fill');
+          const upFeat = hoveredFeatures.find((feature) => feature.layer.id === 'audit-up-fill');
+          const hoveredFeature = upFeat || baseFeat;
+          if (!hoveredFeature) {
+            clearDualHover();
+            return;
+          }
+
           map.getCanvas().style.cursor = 'pointer';
 
-          const featProps = e.features[0].properties;
-          const code = featProps.codatzbs;
-          const areaNorm = featProps.nombre_area_normalizado;
-
-          // Buscar geometrías coincidentes en ambos almacenes
-          const baseFeat = baseMapRef.current.get(code);
-          const upFeat = upMapRef.current.get(code);
-
-          const targetBaseId = baseFeat ? baseFeat.id : (featProps.feature_id?.startsWith('BASE_') ? featProps.feature_id : null);
-          const targetUpId = upFeat ? upFeat.id : (featProps.feature_id?.startsWith('UP_') ? featProps.feature_id : null);
+          const featProps = hoveredFeature.properties;
+          const isArea = Boolean(featProps.is_area);
+          const code = isArea
+            ? featProps.area_cd
+            : (featProps.codatzbs || featProps.zbs_cd);
+          const areaNorm = featProps.nombre_area_normalizado || featProps.area_st;
+          const targetBaseId = baseFeat?.id || null;
+          const targetUpId = upFeat?.id || null;
 
           // Si cambió la zona enfocada, actualizar el estado de hover simultáneo
           if (targetBaseId !== currentHoveredBaseId || targetUpId !== currentHoveredUpId) {
@@ -571,8 +637,8 @@ export default function ValidadorShapes() {
 
           // Construcción del tooltip comparativo Base 2024 vs Propuesta
           const baseProps = baseFeat?.properties;
-          const upProps = upFeat?.properties || (!featProps.feature_id?.startsWith('BASE_') ? featProps : null);
-          const title = featProps.is_area ? `Área: ${areaNorm}` : `ZBS: ${featProps.n_zbs || code}`;
+          const upProps = upFeat?.properties;
+          const title = isArea ? `Área: ${areaNorm}` : `ZBS: ${featProps.n_zbs || code}`;
 
           let comparisonHtml = `
             <div style="font-family:system-ui,sans-serif;padding:4px 6px;line-height:1.35;min-width:210px;max-width:280px;">
@@ -632,11 +698,8 @@ export default function ValidadorShapes() {
             .addTo(map);
         };
 
-        map.on('mousemove', 'audit-up-fill', handleDualHoverMove);
-        map.on('mousemove', 'audit-base-fill', handleDualHoverMove);
-
-        map.on('mouseleave', 'audit-up-fill', clearDualHover);
-        map.on('mouseleave', 'audit-base-fill', clearDualHover);
+        map.on('mousemove', handleDualHoverMove);
+        map.on('mouseleave', clearDualHover);
 
         mapRef.current = map;
         setMapLoaded(true);
@@ -660,6 +723,7 @@ export default function ValidadorShapes() {
     if (map.getLayer('audit-base-fill')) {
       map.setLayoutProperty('audit-base-fill', 'visibility', showBaseLayer ? 'visible' : 'none');
       map.setLayoutProperty('audit-base-line', 'visibility', showBaseLayer ? 'visible' : 'none');
+      map.setLayoutProperty('audit-base-hover-line', 'visibility', showBaseLayer ? 'visible' : 'none');
       map.setPaintProperty('audit-base-fill', 'fill-opacity', [
         'case',
         ['boolean', ['feature-state', 'hover'], false],
@@ -830,15 +894,18 @@ export default function ValidadorShapes() {
   const processUploadedGeoJSON = (file) => {
     if (!file) return;
 
+    pendingGeoJSONRef.current = null;
+    setPendingGeoJSON(null);
     upFeaturesRef.current = [];
     upMapRef.current.clear();
     setReport(null);
     setSpatialAudit({ matches: [], modified: [] });
     setFileName(file.name);
+    setFileStats(null);
     setSelectedIssueFocus(null);
     setNotification(null);
     setLoading(true);
-    setProcessingStatus(`Analizando ${file.name}...`);
+    setProcessingStatus(`Leyendo ${file.name}...`);
 
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -856,83 +923,167 @@ export default function ValidadorShapes() {
           return;
         }
 
-        // Validación estricta en TODOS los elementos del GeoJSON
-        const validation = validateAllGeoJsonFeatures(json.features);
+        const availableColumns = new Set();
+        json.features.forEach((feature) => {
+          const properties = feature?.properties;
+          if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
+            Object.keys(properties).forEach((column) => availableColumns.add(column));
+          }
+        });
+        const columns = [...availableColumns];
+        const mapping = Object.fromEntries(MANDATORY_GEOJSON_FIELDS.map((field) => {
+          const matchingColumn = columns.find((column) => column.toLowerCase() === field);
+          return [
+            field,
+            matchingColumn ? `${GEOJSON_COLUMN_MAPPING_PREFIX}${encodeURIComponent(matchingColumn)}` : ''
+          ];
+        }));
 
-        if (!validation.valid) {
-          setNotification({
-            type: 'error',
-            text: `Validación fallida: ${validation.error} Se exige que todos los registros incluyan obligatoriamente: ccaa_cd, zbs_cd, zbs_st, area_cd, area_st junto con la geometría.`
-          });
+        if (columns.length === 0) {
+          setNotification({ type: 'error', text: 'El GeoJSON no contiene propiedades para mapear a las cabeceras requeridas.' });
           setLoading(false);
           return;
         }
 
-        const collected = [];
-        const upMap = upMapRef.current;
-        upMap.clear();
-
-        for (let i = 0; i < json.features.length; i++) {
-          const f = json.features[i];
-          const rawProps = f?.properties || {};
-
-          // Extracción canónica de los 5 campos requeridos permitiendo valores vacíos o nulos
-          const ccaaCd = intern(String(rawProps.ccaa_cd ?? targetCCAA).trim());
-          const zbsCd = intern(String(rawProps.zbs_cd ?? '').replace(/\.0+$/, '').trim());
-          const zbsSt = intern(String(rawProps.zbs_st ?? (zbsCd || `ZBS_${i + 1}`)).trim());
-          const areaCd = intern(String(rawProps.area_cd ?? '').trim());
-          const areaSt = intern(String(rawProps.area_st ?? 'Área no asignada').trim());
-
-          const fId = intern(`UP_${ccaaCd || targetCCAA}_${zbsCd || i}`);
-
-          const cleanProps = {
-            feature_id: fId,
-            // Campos canónicos obligatorios
-            ccaa_cd: ccaaCd,
-            zbs_cd: zbsCd,
-            zbs_st: zbsSt,
-            area_cd: areaCd,
-            area_st: areaSt,
-            // Compatibilidad para filtros y leyendas
-            codatzbs: zbsCd,
-            n_zbs: zbsSt,
-            area: areaSt,
-            ccaa_id: ccaaCd,
-            nombre_area_normalizado: intern(areaSt.toUpperCase()),
-            nombre_zbs_normalizado: intern(`${zbsCd}_${zbsSt.toUpperCase()}`),
-            is_area: false
-          };
-
-          const featObj = {
-            type: 'Feature',
-            id: fId,
-            geometry: f.geometry ? {
-              type: f.geometry.type,
-              coordinates: pruneCoordinates(f.geometry.coordinates)
-            } : f.geometry,
-            properties: cleanProps
-          };
-
-          collected.push(featObj);
-          upMap.set(cleanProps.zbs_cd || `TEMP_${i}`, featObj);
-          json.features[i] = null;
-        }
-
-        upFeaturesRef.current = collected;
-        setFileStats({
+        pendingGeoJSONRef.current = { file, features: json.features };
+        setPendingGeoJSON({
           name: file.name,
-          sizeMb: (file.size / (1024 * 1024)).toFixed(2),
-          featuresCount: collected.length
+          featuresCount: json.features.length,
+          columns
         });
-
-        syncMapSources();
-        ejecutarAuditoria();
+        setGeoJSONMapping(mapping);
+        setFileName(file.name);
+        setFileStats(null);
+        setLoading(false);
       } catch (err) {
         setNotification({ type: 'error', text: 'Error al parsear el archivo GeoJSON. Asegúrate de que sea un JSON válido.' });
         setLoading(false);
       }
     };
+    reader.onerror = () => {
+      setNotification({ type: 'error', text: `No se pudo leer el archivo ${file.name}.` });
+      setLoading(false);
+    };
     reader.readAsText(file);
+  };
+
+  const applyGeoJSONMapping = () => {
+    const pending = pendingGeoJSONRef.current;
+    if (!pending) return;
+
+    const missingMappings = MANDATORY_GEOJSON_FIELDS.filter((field) => !geoJSONMapping[field]);
+    if (missingMappings.length > 0) {
+      setNotification({
+        type: 'error',
+        text: `Selecciona una columna para cada cabecera requerida: ${missingMappings.join(', ')}.`
+      });
+      return;
+    }
+
+    const { file, features } = pending;
+    upFeaturesRef.current = [];
+    upMapRef.current.clear();
+    setReport(null);
+    setSpatialAudit({ matches: [], modified: [] });
+    setSelectedIssueFocus(null);
+    setNotification(null);
+    setLoading(true);
+    setProcessingStatus(`Analizando ${file.name}...`);
+
+    try {
+      const mappedFeatures = features.map((feature) => {
+        const rawProps = feature?.properties && typeof feature.properties === 'object'
+          ? feature.properties
+          : {};
+        const mappedProps = { ...rawProps };
+        MANDATORY_GEOJSON_FIELDS.forEach((field) => {
+          const selection = geoJSONMapping[field];
+          if (field === 'ccaa_cd' && selection.startsWith(CCAA_CODE_MAPPING_PREFIX)) {
+            mappedProps[field] = selection.slice(CCAA_CODE_MAPPING_PREFIX.length);
+          } else {
+            const column = decodeURIComponent(selection.slice(GEOJSON_COLUMN_MAPPING_PREFIX.length));
+            mappedProps[field] = rawProps[column];
+          }
+        });
+        return { ...feature, properties: mappedProps };
+      });
+
+      // Validación estricta en TODOS los elementos del GeoJSON ya mapeado
+      const validation = validateAllGeoJsonFeatures(mappedFeatures);
+      if (!validation.valid) {
+        setNotification({
+          type: 'error',
+          text: `Validación fallida: ${validation.error} Se exige que todos los registros incluyan obligatoriamente: ccaa_cd, zbs_cd, zbs_st, area_cd, area_st junto con la geometría.`
+        });
+        setLoading(false);
+        return;
+      }
+
+      const collected = [];
+      const upMap = upMapRef.current;
+      upMap.clear();
+
+      for (let i = 0; i < mappedFeatures.length; i++) {
+        const f = mappedFeatures[i];
+        const rawProps = f?.properties || {};
+
+        // Extracción canónica de los 5 campos requeridos permitiendo valores vacíos o nulos
+        const ccaaCd = intern(String(rawProps.ccaa_cd ?? targetCCAA).trim());
+        const zbsCd = intern(String(rawProps.zbs_cd ?? '').replace(/\.0+$/, '').trim());
+        const zbsSt = intern(String(rawProps.zbs_st ?? (zbsCd || `ZBS_${i + 1}`)).trim());
+        const areaCd = intern(String(rawProps.area_cd ?? '').trim());
+        const areaSt = intern(String(rawProps.area_st ?? 'Área no asignada').trim());
+
+        const fId = intern(`UP_${ccaaCd || targetCCAA}_${zbsCd || i}`);
+
+        const cleanProps = {
+          feature_id: fId,
+          // Campos canónicos obligatorios
+          ccaa_cd: ccaaCd,
+          zbs_cd: zbsCd,
+          zbs_st: zbsSt,
+          area_cd: areaCd,
+          area_st: areaSt,
+          // Compatibilidad para filtros y leyendas
+          codatzbs: zbsCd,
+          n_zbs: zbsSt,
+          area: areaSt,
+          ccaa_id: ccaaCd,
+          nombre_area_normalizado: intern(areaSt.toUpperCase()),
+          nombre_zbs_normalizado: intern(`${zbsCd}_${zbsSt.toUpperCase()}`),
+          is_area: false
+        };
+
+        const featObj = {
+          type: 'Feature',
+          id: fId,
+          geometry: f.geometry ? {
+            type: f.geometry.type,
+            coordinates: pruneCoordinates(f.geometry.coordinates)
+          } : f.geometry,
+          properties: cleanProps
+        };
+
+        collected.push(featObj);
+        upMap.set(cleanProps.zbs_cd || `TEMP_${i}`, featObj);
+      }
+
+      upFeaturesRef.current = collected;
+      setFileStats({
+        name: file.name,
+        sizeMb: (file.size / (1024 * 1024)).toFixed(2),
+        featuresCount: collected.length
+      });
+      pendingGeoJSONRef.current = null;
+      setPendingGeoJSON(null);
+
+      syncMapSources();
+      ejecutarAuditoria();
+    } catch (err) {
+      console.error('Error al preparar el GeoJSON para auditoría:', err);
+      setNotification({ type: 'error', text: 'No se pudo preparar el GeoJSON con el mapeo seleccionado.' });
+      setLoading(false);
+    }
   };
 
   const handleFileUpload = (e) => {
@@ -1162,45 +1313,248 @@ export default function ValidadorShapes() {
     syncMapSources();
   }, [grouping, syncMapSources]);
 
-  const handleFocusIssue = (issue, typeKey, e) => {
+  const handleFocusIssue = (issue, typeKey, e, focusFeaturesOverride, justificationKey, focusAudit = false) => {
     if (e) e.stopPropagation();
     setSelectedIssueFocus({ issue, typeKey });
 
-    const geom = issue.geometry || issue.upGeom || issue.baseGeom;
-    if (!geom || !mapRef.current) return;
+    const focusFeatures = focusFeaturesOverride || [
+      ...(issue.baseGeom ? [{
+        type: 'Feature',
+        geometry: issue.baseGeom,
+        properties: { focusSide: 'base' }
+      }] : []),
+      ...(issue.upGeom ? [{
+        type: 'Feature',
+        geometry: issue.upGeom,
+        properties: { focusSide: 'up' }
+      }] : []),
+      ...(!issue.baseGeom && !issue.upGeom && issue.geometry ? [{
+        type: 'Feature',
+        geometry: issue.geometry,
+        properties: { focusSide: typeKey === 'elim' ? 'base' : 'up' }
+      }] : [])
+    ];
+    const validFocusFeatures = focusFeatures.filter((feature) => feature?.geometry);
 
-    const bbox = computeBBox(geom);
-    if (bbox) {
-      mapRef.current.fitBounds(bbox, { padding: 90, maxZoom: 13.5, duration: 750 });
-    }
+    if (mapRef.current && validFocusFeatures.length > 0) {
+      const bounds = validFocusFeatures.reduce((currentBounds, feature) => {
+        const featureBounds = computeBBox(feature.geometry);
+        if (!featureBounds) return currentBounds;
+        if (!currentBounds) return featureBounds;
+        return [
+          [
+            Math.min(currentBounds[0][0], featureBounds[0][0]),
+            Math.min(currentBounds[0][1], featureBounds[0][1])
+          ],
+          [
+            Math.max(currentBounds[1][0], featureBounds[1][0]),
+            Math.max(currentBounds[1][1], featureBounds[1][1])
+          ]
+        ];
+      }, null);
+      if (bounds) {
+        mapRef.current.fitBounds(bounds, { padding: 90, maxZoom: 13.5, duration: 750 });
+      }
 
-    // Actualizar capa de foco amarillo
-    const focusSrc = mapRef.current.getSource('audit-focus-source');
-    if (focusSrc) {
-      focusSrc.setData({
+      const focusSrc = mapRef.current.getSource('audit-focus-source');
+      focusSrc?.setData({
         type: 'FeatureCollection',
-        features: [{ type: 'Feature', geometry: geom, properties: {} }]
+        features: validFocusFeatures
       });
     }
 
-    if (isMobile) setMobileTab('map');
+    if (justificationKey) {
+      window.setTimeout(() => {
+        const justification = document.getElementById(`audit-justification-${encodeURIComponent(justificationKey)}`);
+        justification?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        justification?.focus({ preventScroll: true });
+      }, 0);
+    }
+
+    if (isMobile) setMobileTab(focusAudit ? 'audit' : 'map');
   };
+
+  useEffect(() => {
+    if (!mapLoaded || !mapRef.current) return;
+    const map = mapRef.current;
+
+    const handleMapClick = (event) => {
+      const features = map.queryRenderedFeatures(event.point, {
+        layers: ['audit-up-fill', 'audit-base-fill']
+      });
+      if (features.length === 0) return;
+
+      const currentAudit = auditDataRef.current;
+      const currentReport = currentAudit?.report;
+      if (!currentReport) return;
+
+      const candidates = [
+        ...currentAudit.spatialAudit.matches.map((issue) => ({
+          issue,
+          typeKey: 'match',
+          key: `match-${issue.elimCod}`,
+          section: 'espacial'
+        })),
+        ...currentAudit.spatialAudit.modified.map((issue) => ({
+          issue,
+          typeKey: 'mod',
+          key: `mod-${issue.cod}`,
+          section: 'modificadas'
+        })),
+        ...currentReport.cambioCodigo.map((issue) => ({
+          issue,
+          typeKey: 'cod',
+          key: `cod-${issue.upProps.codatzbs || issue.upProps.area_cd || issue.upProps.area_st}`,
+          section: 'cambioCodigo'
+        })),
+        ...currentReport.renombradas.map((issue) => ({
+          issue,
+          typeKey: 'ren',
+          key: `ren-${issue.code}`,
+          section: 'renombradas'
+        })),
+        ...currentReport.nuevas.map((issue) => ({
+          issue,
+          typeKey: 'new',
+          key: `new-${issue.codatzbs || issue.area_cd || issue.area_st}`,
+          section: 'nuevas'
+        })),
+        ...currentReport.eliminadas.map((issue) => ({
+          issue,
+          typeKey: 'elim',
+          key: `elim-${issue.codatzbs || issue.area_cd || issue.area_st}`,
+          section: 'eliminadas'
+        })),
+        ...currentReport.movidas.map((issue) => ({
+          issue,
+          typeKey: 'mov',
+          key: `mov-${issue.code}`,
+          section: 'movidas'
+        }))
+      ];
+
+      const clickedFeatures = features.map((item) => {
+        const sourceId = item.layer?.source || item.source;
+        const isBase = sourceId === 'audit-base-source';
+        const isUp = sourceId === 'audit-up-source';
+        if (!isBase && !isUp) return null;
+
+        const isArea = Boolean(item.properties?.is_area);
+        const sourceFeatures = isBase
+          ? (isArea ? baseAreaFeaturesRef.current : baseFeaturesRef.current)
+          : (isArea ? upAreaFeaturesRef.current : upFeaturesRef.current);
+        const renderedId = item.id ?? item.properties?.feature_id;
+        const sourceFeature = renderedId === null || renderedId === undefined
+          ? null
+          : sourceFeatures.find((feature) => (
+            String(feature.id ?? feature.properties?.feature_id) === String(renderedId)
+          ));
+
+        return {
+          sourceId,
+          isBase,
+          sourceFeature,
+          properties: sourceFeature?.properties || item.properties || {},
+          featureId: sourceFeature?.properties?.feature_id
+            || item.properties?.feature_id
+            || (renderedId === null || renderedId === undefined ? '' : String(renderedId))
+        };
+      }).filter(Boolean);
+
+      const preferredFeature = clickedFeatures.find((feature) => feature.sourceId === 'audit-up-source')
+        || clickedFeatures[0];
+      const valuesFor = (sources, fields) => sources
+        .flatMap((source) => fields.map((field) => source?.[field]))
+        .filter((value) => value !== null && value !== undefined && String(value).trim() !== '')
+        .map((value) => String(value).trim().toUpperCase());
+      const matchesClickedProperties = (candidate, properties) => {
+        const issue = candidate.issue;
+        const issueSources = [issue, issue.baseProps, issue.upProps];
+        const issueCodes = valuesFor(issueSources, [
+          'zbs_cd', 'codatzbs', 'area_cd', 'code', 'cod', 'elimCod', 'newCod'
+        ]);
+        const clickedCodes = new Set(valuesFor([properties], ['zbs_cd', 'codatzbs', 'area_cd']));
+        if (issueCodes.some((code) => clickedCodes.has(code))) return true;
+
+        const issueNames = valuesFor(issueSources, [
+          'zbs_st', 'n_zbs', 'area_st', 'nombre_area_normalizado', 'nom', 'elimNom', 'newNom'
+        ]);
+        const clickedNames = new Set(valuesFor([properties], [
+          'zbs_st', 'n_zbs', 'area_st', 'nombre_area_normalizado'
+        ]));
+        return issueNames.some((name) => clickedNames.has(name));
+      };
+
+      const findExactCandidates = (matching) => matching.filter(({ issue }) => {
+        const issueSources = [issue, issue.baseProps, issue.upProps];
+        const issueFeatureIds = issueSources
+          .map((source) => source?.feature_id)
+          .filter(Boolean)
+          .map(String);
+        return preferredFeature?.featureId && issueFeatureIds.includes(String(preferredFeature.featureId));
+      });
+
+      const exactCandidates = findExactCandidates(candidates);
+      let matchingCandidates = preferredFeature
+        ? candidates.filter((candidate) => matchesClickedProperties(candidate, preferredFeature.properties))
+        : [];
+      if (matchingCandidates.length === 0) {
+        const otherFeatures = clickedFeatures.filter((feature) => feature !== preferredFeature);
+        matchingCandidates = otherFeatures.flatMap((feature) => (
+          candidates.filter((candidate) => matchesClickedProperties(candidate, feature.properties))
+        ));
+      }
+      const prioritizedCandidates = exactCandidates.length > 0
+        ? [...exactCandidates, ...matchingCandidates.filter((candidate) => !exactCandidates.includes(candidate))]
+        : matchingCandidates;
+      const candidate = prioritizedCandidates.find(({ key }) => !currentAudit.comments[key]?.trim())
+        || prioritizedCandidates[0];
+      if (!candidate) {
+        setSelectedIssueFocus(null);
+        setNotification({ type: 'info', text: 'Esta zona no tiene una incidencia que requiera justificación.' });
+        const focusSource = map.getSource('audit-focus-source');
+        focusSource?.setData({ type: 'FeatureCollection', features: [] });
+        return;
+      }
+
+      const focusFeatures = clickedFeatures.flatMap(({ isBase, sourceFeature }) => {
+        if (!sourceFeature?.geometry) return [];
+        return [{
+          type: 'Feature',
+          geometry: sourceFeature.geometry,
+          properties: { focusSide: isBase ? 'base' : 'up' }
+        }];
+      });
+      setIssueSearchFilter('');
+      setNotification(null);
+      setOpenSections((current) => ({ ...current, [candidate.section]: true }));
+      handleFocusIssue(
+        candidate.issue,
+        candidate.typeKey,
+        null,
+        focusFeatures.length > 0 ? focusFeatures : undefined,
+        candidate.key,
+        true
+      );
+    };
+
+    map.on('click', handleMapClick);
+    return () => map.off('click', handleMapClick);
+  }, [mapLoaded, isMobile]);
 
   const qaKpis = useMemo(() => {
     if (!report) return null;
-    const totalIssues =
-      spatialAudit.matches.length +
-      spatialAudit.modified.length +
-      report.cambioCodigo.length +
-      report.renombradas.length +
-      report.nuevas.length +
-      report.eliminadas.length +
-      report.movidas.length;
-
-    let justifiedCount = 0;
-    Object.keys(comments).forEach(k => {
-      if (comments[k]?.trim()) justifiedCount++;
-    });
+    const issueKeys = [
+      ...spatialAudit.matches.map((issue) => `match-${issue.elimCod}`),
+      ...spatialAudit.modified.map((issue) => `mod-${issue.cod}`),
+      ...report.cambioCodigo.map((issue) => `cod-${issue.upProps.codatzbs || issue.upProps.area_cd || issue.upProps.area_st}`),
+      ...report.renombradas.map((issue) => `ren-${issue.code}`),
+      ...report.nuevas.map((issue) => `new-${issue.codatzbs || issue.area_cd || issue.area_st}`),
+      ...report.eliminadas.map((issue) => `elim-${issue.codatzbs || issue.area_cd || issue.area_st}`),
+      ...report.movidas.map((issue) => `mov-${issue.code}`)
+    ];
+    const totalIssues = issueKeys.length;
+    const justifiedCount = issueKeys.filter((key) => comments[key]?.trim()).length;
 
     const completionRate = totalIssues === 0 ? 100 : Math.min(100, Math.round((justifiedCount / totalIssues) * 100));
 
@@ -1604,6 +1958,87 @@ export default function ValidadorShapes() {
             </span>
           </div>
 
+          {pendingGeoJSON && (
+            <section
+              aria-label="Mapeo de cabeceras GeoJSON"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.55rem',
+                padding: '0.75rem',
+                border: `1px solid ${ASPIRE_THEME.border}`,
+                borderRadius: '8px',
+                backgroundColor: '#ffffff'
+              }}
+            >
+              <div>
+                <strong style={{ display: 'block', fontSize: '0.75rem', color: ASPIRE_THEME.black }}>
+                  Mapeo de cabeceras
+                </strong>
+                <span style={{ fontSize: '0.67rem', color: ASPIRE_THEME.textSecondary }}>
+                  Asigna las columnas del archivo ({pendingGeoJSON.featuresCount} elementos) a los campos requeridos.
+                </span>
+              </div>
+              {MANDATORY_GEOJSON_FIELDS.map((field) => (
+                <label key={field} style={{ display: 'grid', gridTemplateColumns: '0.85fr 1.15fr', alignItems: 'center', gap: '8px', fontSize: '0.7rem', fontWeight: '700' }}>
+                  <span>{field}</span>
+                  <select
+                    value={geoJSONMapping[field] || ''}
+                    onChange={(e) => setGeoJSONMapping((current) => ({ ...current, [field]: e.target.value }))}
+                    disabled={loading}
+                    style={{
+                      width: '100%',
+                      minWidth: 0,
+                      padding: '0.38rem',
+                      borderRadius: '5px',
+                      border: `1px solid ${ASPIRE_THEME.border}`,
+                      backgroundColor: '#ffffff',
+                      fontSize: '0.7rem'
+                    }}
+                  >
+                    <option value="">Selecciona una columna</option>
+                    <optgroup label="Columnas del archivo">
+                      {pendingGeoJSON.columns.map((column) => (
+                        <option
+                          key={column}
+                          value={`${GEOJSON_COLUMN_MAPPING_PREFIX}${encodeURIComponent(column)}`}
+                        >
+                          {column}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {field === 'ccaa_cd' && (
+                      <optgroup label="Código fijo de comunidad autónoma">
+                        {COMUNIDADES.map((comunidad) => (
+                          <option key={comunidad.id} value={`${CCAA_CODE_MAPPING_PREFIX}${comunidad.id}`}>
+                            {comunidad.nombre} ({comunidad.id})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </label>
+              ))}
+              <button
+                type="button"
+                onClick={applyGeoJSONMapping}
+                disabled={loading}
+                style={{
+                  padding: '0.5rem',
+                  border: 'none',
+                  borderRadius: '5px',
+                  backgroundColor: loading ? ASPIRE_THEME.borderDark : ASPIRE_THEME.blue,
+                  color: '#ffffff',
+                  fontSize: '0.72rem',
+                  fontWeight: '700',
+                  cursor: loading ? 'not-allowed' : 'pointer'
+                }}
+              >
+                Mapear columnas y auditar
+              </button>
+            </section>
+          )}
+
           {/* Notification banner */}
           {notification && (
             <div
@@ -1776,7 +2211,9 @@ export default function ValidadorShapes() {
                               <span>➔</span>
                               <span style={{ color: '#16A34A', fontWeight: '700' }}>{m.newNom}</span>
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Escribe la justificación técnica..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -1845,7 +2282,9 @@ export default function ValidadorShapes() {
                               <span style={{ fontWeight: '700', fontSize: '0.74rem', color: ASPIRE_THEME.purpleMod }}>{z.nom}</span>
                               <span style={{ fontSize: '0.64rem', background: '#EDE9FE', padding: '1px 5px', borderRadius: '3px' }}>Cód: {z.cod}</span>
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Justificación del ajuste perimetral..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -1916,7 +2355,9 @@ export default function ValidadorShapes() {
                               <span style={{ fontWeight: '700', fontSize: '0.74rem', color: ASPIRE_THEME.greenNew }}>{title}</span>
                               <span style={{ fontSize: '0.64rem', background: '#DCFCE7', padding: '1px 5px', borderRadius: '3px' }}>{sub}</span>
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Justificación del alta..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -1976,7 +2417,9 @@ export default function ValidadorShapes() {
                               <span style={{ fontWeight: '700', fontSize: '0.74rem', color: ASPIRE_THEME.redBase, textDecoration: 'line-through' }}>{title}</span>
                               <span style={{ fontSize: '0.64rem', background: '#FEE2E2', padding: '1px 5px', borderRadius: '3px' }}>{sub}</span>
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Motivo de la baja..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -2037,7 +2480,9 @@ export default function ValidadorShapes() {
                             <div style={{ fontSize: '0.68rem', margin: '2px 0 4px 0' }}>
                               <s>{prevCode || '(Sin código)'}</s> ➔ <strong>{newCode || '(Nuevo)'}</strong>
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Motivo..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -2098,7 +2543,9 @@ export default function ValidadorShapes() {
                                 ? `Integración: ${z.baseProps?.total_zbs || 0} ZBS ➔ ${z.upProps?.total_zbs || 0} ZBS`
                                 : `De "${z.baseProps?.area || z.baseProps?.area_st}" ➔ "${z.upProps?.area || z.upProps?.area_st}"`}
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Justificación del cambio..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
@@ -2160,7 +2607,9 @@ export default function ValidadorShapes() {
                             <div style={{ fontSize: '0.64rem', color: ASPIRE_THEME.textSecondary, marginTop: '2px' }}>
                               Cód: {z.code}
                             </div>
+                            {renderJustificationStatus(key)}
                             <textarea
+                              id={`audit-justification-${encodeURIComponent(key)}`}
                               placeholder="Justificación del renombrado toponímico..."
                               value={comments[key] || ''}
                               onChange={(e) => handleCommentChange(key, e.target.value)}
